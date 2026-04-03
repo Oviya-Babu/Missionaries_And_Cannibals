@@ -1,12 +1,12 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { checkWin, getStateFromCharacters, checkGameOver } from '../logic/gameRules';
-import { solve, getNextBestMove, getHintCharacters, explainMove, explainWhySafe, explainWhyNotOthers, generateAITeaching } from '../logic/bfsSolver';
+import { solve, computeOptimalPath, getNextFromPath, getHintFromPath, explainMove, explainWhySafe, generateAITeaching } from '../logic/bfsSolver';
 import River from './River';
 import Boat from './Boat';
 import Character from './Character';
 import Bank from './Bank';
 import Controls from './Controls';
-import AIOverlay from './AIOverlay';
+import AIPanel from './AIOverlay';
 import './MissionariesGame.css';
 
 const INITIAL_CHARACTERS = [
@@ -39,6 +39,12 @@ export default function MissionariesGame() {
   const [moveHistory, setMoveHistory] = useState([]);
   const autoSolveRef = useRef(false);
 
+  // PRECOMPUTED BFS PATH — computed once on mount
+  const optimalPathRef = useRef(null);
+  useEffect(() => {
+    optimalPathRef.current = computeOptimalPath();
+  }, []);
+
   // Refs for fresh async values
   const charsRef = useRef(characters);
   const boatRef = useRef(boatSide);
@@ -49,10 +55,9 @@ export default function MissionariesGame() {
   useEffect(() => { moveCountRef.current = moveCount; }, [moveCount]);
   useEffect(() => { learningRef.current = learningMode; }, [learningMode]);
 
-  // Compute fear state: are humans outnumbered on any side?
+  // Compute fear state
   const getFearSide = useCallback(() => {
     const state = getStateFromCharacters(characters, boatSide);
-    // Show fear when it's getting close (equal or outnumbered)
     const leftDanger = state.left.M > 0 && state.left.C >= state.left.M && state.left.C > 0;
     const rightDanger = state.right.M > 0 && state.right.C >= state.right.M && state.right.C > 0;
     if (leftDanger && rightDanger) return 'both';
@@ -63,11 +68,11 @@ export default function MissionariesGame() {
 
   const fearSide = getFearSide();
 
-  // Compute hints
+  // Compute hints using precomputed path
   useEffect(() => {
     if (showHints && gameStatus === 'playing') {
       const state = getStateFromCharacters(characters, boatSide);
-      const hint = getHintCharacters(state);
+      const hint = getHintFromPath(optimalPathRef.current, state);
       setHintChars(hint);
     } else {
       setHintChars(null);
@@ -81,16 +86,13 @@ export default function MissionariesGame() {
   // ---------- BOARDING ----------
   const handleSelect = useCallback((charId) => {
     if (isAnimating || gameStatus !== 'playing') return;
-
     if (passengers.includes(charId)) {
       setPassengers(prev => prev.filter(id => id !== charId));
       return;
     }
-
     const char = characters.find(c => c.id === charId);
     if (!char || char.side !== boatSide) return;
     if (passengers.length >= 2) return;
-
     setPassengers(prev => [...prev, charId]);
   }, [isAnimating, gameStatus, characters, boatSide, passengers]);
 
@@ -115,16 +117,14 @@ export default function MissionariesGame() {
     );
     const newState = getStateFromCharacters(updatedChars, newSide);
 
-    // ANIMATE: boat crosses
+    // ANIMATE
     setBoatSide(newSide);
     await sleep(1300);
-
-    // LAND
     setCharacters(updatedChars);
     setPassengers([]);
     await sleep(300);
 
-    // CHECK: game over?
+    // CHECK game over
     const gameOverSide = checkGameOver(newState);
     if (gameOverSide) {
       setGameStatus('gameover');
@@ -135,21 +135,20 @@ export default function MissionariesGame() {
         const side = gameOverSide === 'left' ? 'Left' : 'Right';
         const sM = gameOverSide === 'left' ? newState.left.M : newState.right.M;
         const sC = gameOverSide === 'left' ? newState.left.C : newState.right.C;
-        addMessage(`🧠 ${side} bank had ${sM} human${sM !== 1 ? 's' : ''} vs ${sC} monster${sC !== 1 ? 's' : ''}. Monsters outnumbered humans — they attacked!`, 'info');
+        addMessage(`🧠 ${side} bank: ${sM}H vs ${sC}Z — monsters attacked!`, 'info');
       }
       setIsAnimating(false);
       return false;
     }
 
-    // UPDATE move count
+    // UPDATE
     const newMoveCount = curMoveCount + 1;
     setMoveCount(newMoveCount);
 
-    const moveDesc = `Move ${newMoveCount}: ${moveLabel} → ${newSide}`;
+    const moveDesc = `${moveLabel} → ${newSide}`;
     setMoveHistory(prev => [...prev, { desc: moveDesc, state: newState }]);
-    addMessage(`✅ ${moveDesc}`, 'success');
+    addMessage(`✅ Move ${newMoveCount}: ${moveDesc}`, 'success');
 
-    // EXPLAIN in learning mode
     if (isLearning) {
       const explanation = explainMove(currentState, newState, {
         m: movingChars.filter(c => c.type === 'missionary').length,
@@ -157,26 +156,16 @@ export default function MissionariesGame() {
         label: moveLabel,
       });
       addMessage(`📝 ${explanation}`, 'info');
-
-      const whySafe = explainWhySafe(currentState, newState, {
-        m: movingChars.filter(c => c.type === 'missionary').length,
-        c: movingChars.filter(c => c.type === 'cannibal').length,
-        label: moveLabel,
-      });
-      if (whySafe) addMessage(`🛡️ ${whySafe}`, 'info');
     }
 
-    // CHECK: win?
+    // CHECK win
     if (checkWin(updatedChars)) {
       setGameStatus('won');
       addMessage(`🎉 YOU WIN in ${newMoveCount} moves!`, 'success');
-      addMessage(newMoveCount <= 11 ? '🏆 Optimal solution!' : `🏆 Optimal is 11 moves. Can you do better?`, newMoveCount <= 11 ? 'success' : 'info');
-      if (isLearning) {
-        addMessage('🧠 BFS found this solution by exploring states level-by-level, guaranteeing the shortest path!', 'info');
-      }
+      addMessage(newMoveCount <= 11 ? '🏆 Optimal!' : `🏆 Optimal is 11 moves.`, newMoveCount <= 11 ? 'success' : 'info');
     } else {
-      // AI TUTOR suggestion
-      const aiMsg = generateAITeaching(newState, newMoveCount, isLearning);
+      // AI suggestion from PRECOMPUTED path
+      const aiMsg = generateAITeaching(optimalPathRef.current, newState, newMoveCount, isLearning);
       addMessage(aiMsg.text, aiMsg.type);
     }
 
@@ -184,11 +173,11 @@ export default function MissionariesGame() {
     return true;
   }, [addMessage]);
 
-  // ---------- GO BUTTON ----------
+  // ---------- GO ----------
   const handleGo = useCallback(() => {
     if (isAnimating || gameStatus !== 'playing') return;
     if (passengers.length === 0) {
-      addMessage('⚠️ Board characters first, then press GO!', 'warning');
+      addMessage('⚠️ Board characters first!', 'warning');
       return;
     }
     executeMove([...passengers]);
@@ -207,8 +196,10 @@ export default function MissionariesGame() {
     setMoveHistory([]);
     setShakeScene(false);
     setUnsafeSide(null);
+    // Recompute path on reset
+    optimalPathRef.current = computeOptimalPath();
     setMessages([{
-      text: '🔄 Game reset!\n👆 Click characters to board the boat, then press GO.\n🎯 Keep humans safe from monsters!',
+      text: '🔄 Game reset!\n👆 Click characters to board, then press GO.\n🎯 Keep humans safe!',
       type: 'info'
     }]);
   }, []);
@@ -218,13 +209,12 @@ export default function MissionariesGame() {
     const state = getStateFromCharacters(charsRef.current, boatRef.current);
     const solution = solve(state);
     if (!solution || solution.length === 0) {
-      addMessage('😰 No solution from current state. Reset the game!', 'error');
+      addMessage('😰 No solution. Reset!', 'error');
       return;
     }
-
     setAutoSolving(true);
     autoSolveRef.current = true;
-    addMessage('🤖 Auto-solving with BFS... Watch and learn!', 'info');
+    addMessage('🤖 Auto-solving with BFS...', 'info');
 
     let localChars = [...charsRef.current.map(c => ({ ...c }))];
     let localBoat = boatRef.current;
@@ -235,14 +225,11 @@ export default function MissionariesGame() {
       if (!autoSolveRef.current) break;
 
       const step = solution[i];
-      const mCount = step.move.m;
-      const cCount = step.move.c;
-
       const mOnSide = localChars.filter(c => c.type === 'missionary' && c.side === localBoat);
       const cOnSide = localChars.filter(c => c.type === 'cannibal' && c.side === localBoat);
       const toBoard = [
-        ...mOnSide.slice(0, mCount),
-        ...cOnSide.slice(0, cCount),
+        ...mOnSide.slice(0, step.move.m),
+        ...cOnSide.slice(0, step.move.c),
       ].map(c => c.id);
 
       setPassengers(toBoard);
@@ -253,12 +240,9 @@ export default function MissionariesGame() {
       if (!success) break;
 
       const newSide = localBoat === 'left' ? 'right' : 'left';
-      localChars = localChars.map(c =>
-        toBoard.includes(c.id) ? { ...c, side: newSide } : c
-      );
+      localChars = localChars.map(c => toBoard.includes(c.id) ? { ...c, side: newSide } : c);
       localBoat = newSide;
     }
-
     autoSolveRef.current = false;
     setAutoSolving(false);
   }, [executeMove, addMessage]);
@@ -266,7 +250,7 @@ export default function MissionariesGame() {
   const handleStopSolve = useCallback(() => {
     autoSolveRef.current = false;
     setAutoSolving(false);
-    addMessage('⏹️ Auto-solve stopped.', 'info');
+    addMessage('⏹️ Stopped.', 'info');
   }, [addMessage]);
 
   // ---------- POSITIONING ----------
@@ -300,8 +284,10 @@ export default function MissionariesGame() {
 
   const boatX = boatSide === 'left' ? 30 : 58;
 
+  // ===== 2-COLUMN LAYOUT =====
   return (
     <div className="mc-app fullscreen-mode">
+      {/* LEFT: Game Area */}
       <div className={`mc-scene ${shakeScene ? 'shake' : ''}`}>
         <div className="scene-sky">
           <div className="cloud cloud-1" />
@@ -321,26 +307,16 @@ export default function MissionariesGame() {
           </button>
         )}
 
-        {/* Move counter */}
-        <div className="move-counter">
-          ⛵ Moves: {moveCount}
-        </div>
+        <div className="move-counter">⛵ Moves: {moveCount}</div>
 
         <Bank side="left" unsafe={unsafeSide === 'left'} />
         <River />
         <Bank side="right" unsafe={unsafeSide === 'right'} />
-        <Boat
-          side={boatSide}
-          x={boatX}
-          passengerCount={passengers.length}
-          onClick={handleGo}
-        />
+        <Boat side={boatSide} x={boatX} passengerCount={passengers.length} onClick={handleGo} />
 
         {characters.map(char => {
           const pos = getCharPosition(char);
-          const charFearful = char.type === 'missionary' && (
-            fearSide === char.side || fearSide === 'both'
-          );
+          const charFearful = char.type === 'missionary' && (fearSide === char.side || fearSide === 'both');
           return (
             <Character
               key={char.id}
@@ -377,12 +353,6 @@ export default function MissionariesGame() {
           </div>
         )}
 
-        <AIOverlay
-          messages={messages}
-          learningMode={learningMode}
-          moveLog={moveHistory}
-        />
-
         <Controls
           onReset={handleReset}
           onHint={() => setShowHints(p => !p)}
@@ -394,6 +364,13 @@ export default function MissionariesGame() {
           disabled={isAnimating || gameStatus !== 'playing'}
         />
       </div>
+
+      {/* RIGHT: AI Panel */}
+      <AIPanel
+        messages={messages}
+        learningMode={learningMode}
+        moveLog={moveHistory}
+      />
     </div>
   );
 }

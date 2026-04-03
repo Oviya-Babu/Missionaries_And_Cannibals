@@ -1,9 +1,9 @@
 const MOVES = [
-  { m: 1, c: 0, label: '1 human' },
+  { m: 0, c: 2, label: '2 monsters' },
   { m: 0, c: 1, label: '1 monster' },
   { m: 1, c: 1, label: '1 human and 1 monster' },
   { m: 2, c: 0, label: '2 humans' },
-  { m: 0, c: 2, label: '2 monsters' },
+  { m: 1, c: 0, label: '1 human' },
 ];
 
 function stateKey(s) {
@@ -40,6 +40,7 @@ function getSuccessors(state) {
   return results;
 }
 
+// Core BFS solver — returns array of steps from initialState to goal
 export function solve(initialState) {
   if (!initialState) initialState = { left: { M: 3, C: 3 }, right: { M: 0, C: 0 }, boat: 'left' };
   const goal = s => s.left.M === 0 && s.left.C === 0 && s.boat === 'right';
@@ -67,6 +68,72 @@ export function solve(initialState) {
   return null;
 }
 
+// ===== PRECOMPUTED PATH SYSTEM =====
+
+// Compute the full optimal path ONCE from the initial state.
+// Returns an array of states: [initialState, state1, state2, ..., goalState]
+// along with the moves between them.
+export function computeOptimalPath() {
+  const initial = { left: { M: 3, C: 3 }, right: { M: 0, C: 0 }, boat: 'left' };
+  const solution = solve(initial);
+  if (!solution) return null;
+
+  // Build full path: initial state + each step's resulting state
+  const fullPath = [{ state: initial, move: null }];
+  for (const step of solution) {
+    fullPath.push({ state: step.state, move: step.move });
+  }
+  return fullPath;
+}
+
+// Find the current state's index in the precomputed path using stateKey matching
+export function findStateInPath(path, currentState) {
+  if (!path) return -1;
+  const key = stateKey(currentState);
+  return path.findIndex(entry => stateKey(entry.state) === key);
+}
+
+// Get the next move from the precomputed path given the current state
+// If user deviated from path, falls back to re-solving from current state
+export function getNextFromPath(path, currentState) {
+  const idx = findStateInPath(path, currentState);
+
+  if (idx >= 0 && idx < path.length - 1) {
+    // User is ON the optimal path — return the next step
+    const nextEntry = path[idx + 1];
+    const remaining = path.length - 1 - idx;
+    return {
+      move: nextEntry.move,
+      nextState: nextEntry.state,
+      remaining,
+      onPath: true,
+    };
+  }
+
+  // User deviated — recompute from current state
+  const solution = solve(currentState);
+  if (!solution || solution.length === 0) return null;
+
+  return {
+    move: solution[0].move,
+    nextState: solution[0].state,
+    remaining: solution.length,
+    onPath: false,
+  };
+}
+
+// Get which characters to highlight as hints
+export function getHintFromPath(path, currentState) {
+  const result = getNextFromPath(path, currentState);
+  if (!result) return { missionaries: 0, cannibals: 0 };
+  return {
+    missionaries: result.move.m,
+    cannibals: result.move.c,
+    move: result.move,
+  };
+}
+
+// Legacy compatibility
 export function getNextBestMove(currentState) {
   const solution = solve(currentState);
   if (solution && solution.length > 0) return solution[0];
@@ -79,6 +146,8 @@ export function getHintCharacters(currentState) {
   return { missionaries: next.move.m, cannibals: next.move.c, move: next.move };
 }
 
+// ===== EXPLANATION FUNCTIONS =====
+
 export function explainMove(fromState, toState, move) {
   const dir = fromState.boat === 'left' ? 'Left → Right' : 'Right → Left';
   const lM = toState.left.M, lC = toState.left.C;
@@ -86,116 +155,76 @@ export function explainMove(fromState, toState, move) {
   let msg = `Moved ${move.label} (${dir}).`;
   msg += ` Now: Left(${lM}H, ${lC}Z) | Right(${rM}H, ${rC}Z).`;
   if ((lM === 0 || lM >= lC) && (rM === 0 || rM >= rC)) {
-    msg += ' ✅ Safe — humans are protected on both sides!';
+    msg += ' ✅ Safe!';
   }
   return msg;
 }
 
-// Enhanced: explain WHY a move is safe
 export function explainWhySafe(fromState, toState, move) {
   const lM = toState.left.M, lC = toState.left.C;
   const rM = toState.right.M, rC = toState.right.C;
   const reasons = [];
-
   if (lM === 0) reasons.push('Left bank has no humans to protect.');
-  else if (lM >= lC) reasons.push(`Left bank: ${lM} humans ≥ ${lC} monsters — humans are safe.`);
-
+  else if (lM >= lC) reasons.push(`Left bank: ${lM}H ≥ ${lC}Z — safe.`);
   if (rM === 0) reasons.push('Right bank has no humans to protect.');
-  else if (rM >= rC) reasons.push(`Right bank: ${rM} humans ≥ ${rC} monsters — humans are safe.`);
-
+  else if (rM >= rC) reasons.push(`Right bank: ${rM}H ≥ ${rC}Z — safe.`);
   return reasons.join(' ');
 }
 
-// Enhanced: explain why alternative moves would fail
 export function explainWhyNotOthers(currentState) {
   const warnings = [];
   const dir = currentState.boat === 'left' ? -1 : 1;
-
   for (const move of MOVES) {
     const nLM = currentState.left.M + dir * move.m;
     const nLC = currentState.left.C + dir * move.c;
     const nRM = 3 - nLM;
     const nRC = 3 - nLC;
-
-    if (nLM < 0 || nLC < 0 || nRM < 0 || nRC < 0) continue; // impossible
+    if (nLM < 0 || nLC < 0 || nRM < 0 || nRC < 0) continue;
     const unsafe = (nLM > 0 && nLC > nLM) || (nRM > 0 && nRC > nRM);
     if (unsafe) {
       let why = `Moving ${move.label} → `;
-      if (nLM > 0 && nLC > nLM) why += `Left bank would have ${nLM}H vs ${nLC}Z — humans outnumbered!`;
-      else if (nRM > 0 && nRC > nRM) why += `Right bank would have ${nRM}H vs ${nRC}Z — humans outnumbered!`;
+      if (nLM > 0 && nLC > nLM) why += `Left: ${nLM}H vs ${nLC}Z — outnumbered!`;
+      else if (nRM > 0 && nRC > nRM) why += `Right: ${nRM}H vs ${nRC}Z — outnumbered!`;
       warnings.push(why);
     }
   }
   return warnings;
 }
 
-export function explainInvalidMove(fromState, move) {
-  const dir = fromState.boat === 'left' ? -1 : 1;
-  const nLM = fromState.left.M + dir * move.m;
-  const nLC = fromState.left.C + dir * move.c;
-  const nRM = 3 - nLM;
-  const nRC = 3 - nLC;
-  if (nLM < 0 || nLC < 0 || nRM < 0 || nRC < 0) return 'Not enough characters on this bank.';
-  let r = `Would result in Left(${nLM}H, ${nLC}Z), Right(${nRM}H, ${nRC}Z). `;
-  if (nLM > 0 && nLC > nLM) r += `Left bank: ${nLC} monsters outnumber ${nLM} humans!`;
-  if (nRM > 0 && nRC > nRM) r += `Right bank: ${nRC} monsters outnumber ${nRM} humans!`;
-  return r;
-}
+// Build AI teaching message using precomputed path
+export function generateAITeaching(path, currentState, moveNum, learningMode) {
+  const result = getNextFromPath(path, currentState);
 
-export function explainAlgorithm() {
-  return [
-    { title: '🔍 What is BFS?', text: 'I explore all possible safe states step by step — like ripples spreading in a pond. First all states 1 move away, then 2 moves, and so on.' },
-    { title: '🎯 Why BFS works here', text: 'Because I check every possibility level by level, I guarantee finding the SHORTEST solution — the fewest boat trips needed.' },
-    { title: '🧩 How I think', text: 'Each state is: "How many humans & monsters are on each bank, and where is the boat?" From any state, I try all valid boat loads.' },
-    { title: '🔄 Avoiding repeats', text: 'I remember every state I\'ve visited. If I see the same combination again, I skip it — no infinite loops!' },
-    { title: '🏆 Finding the path', text: 'Once I reach the goal (everyone on the right), I trace back through my memory to rebuild the exact sequence of optimal moves.' },
-  ];
-}
-
-// Enhanced: generate rich teaching messages
-export function generateAITeaching(currentState, moveNum, learningMode) {
-  const solution = solve(currentState);
-
-  if (!solution || solution.length === 0) {
+  if (!result) {
     if (currentState.left.M === 0 && currentState.left.C === 0) {
       return { text: '🎉 Perfect! Everyone crossed safely!', type: 'success' };
     }
-    return { text: '😰 No safe path exists from here — this state is a dead end. Try restarting!', type: 'error' };
+    return { text: '😰 Dead end — no safe moves. Restart!', type: 'error' };
   }
 
-  const next = solution[0];
-  const remaining = solution.length;
-  const m = next.move.m;
-  const c = next.move.c;
+  const m = result.move.m;
+  const c = result.move.c;
   const parts = [];
   if (m > 0) parts.push(`${m} Human${m > 1 ? 's' : ''}`);
   if (c > 0) parts.push(`${c} Monster${c > 1 ? 's' : ''}`);
   const direction = currentState.boat === 'left' ? 'Right' : 'Left';
+  const pathNote = result.onPath ? '' : '\n🔀 You left the optimal path — recalculated!';
 
   if (!learningMode) {
     return {
-      text: `💡 Hint: Move ${parts.join(' & ')} → ${direction} (${remaining} moves to win)`,
+      text: `💡 Move ${parts.join(' & ')} → ${direction} (${result.remaining} left)${pathNote}`,
       type: 'hint'
     };
   }
 
-  // Learning mode: richer explanation
-  const whySafe = explainWhySafe(
-    currentState,
-    next.state,
-    next.move
-  );
+  const whySafe = explainWhySafe(currentState, result.nextState, result.move);
   const badMoves = explainWhyNotOthers(currentState);
-  const badPreview = badMoves.length > 0 ? `\n⚠️ ${badMoves[0]}` : '';
+  const badLine = badMoves.length > 0 ? `\n⚠️ ${badMoves[0]}` : '';
 
   return {
-    text: `💡 Best: Move ${parts.join(' & ')} → ${direction}\n✅ ${whySafe}${badPreview}\n📊 ${remaining} moves remain on the optimal path.`,
+    text: `💡 Best: Move ${parts.join(' & ')} → ${direction}\n✅ ${whySafe}${badLine}\n📊 ${result.remaining} moves to goal.${pathNote}`,
     type: 'hint'
   };
-}
-
-export function generateAIMessage(currentState, moveNum) {
-  return generateAITeaching(currentState, moveNum, false);
 }
 
 export { MOVES };
